@@ -132,7 +132,7 @@ public final class MainActivity extends Activity {
         paste = button("粘贴码并签到", false); paste.setOnClickListener(v -> pasteDialog());
         alternatives.addView(image, new LinearLayout.LayoutParams(0, -2, 1)); alternatives.addView(paste, new LinearLayout.LayoutParams(0, -2, 1));
         taskCard.addView(alternatives);
-        taskCard.addView(text("动态码过期会暂停后续账号；补扫新码时跳过已完成账号。", 11, MUTED));
+        taskCard.addView(text("动态码过期会暂停后续账号。补扫时会再次提交待核对账号，跳过已完成账号。", 11, MUTED));
 
         LinearLayout resultCard = card(body, "03  执行进度");
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal); progress.setIndeterminateTintList(ColorStateList.valueOf(ACCENT)); progress.setProgressTintList(ColorStateList.valueOf(ACCENT)); progress.setVisibility(View.GONE); resultCard.addView(progress);
@@ -332,22 +332,28 @@ public final class MainActivity extends Activity {
         });
     }
 
-    /** Write-ahead journal: a process death or timeout never silently resubmits the same account. */
+    /** Records each submission before sending so interrupted requests remain available for review. */
     private SigninGateway journalGateway() {
         return new SigninGateway() {
             @Override public Account login(String phone, String password) throws Exception { return client.login(phone, password); }
             @Override public List<ActivityContext> prepare(Account account) throws Exception { return client.prepare(account); }
             @Override public SignResult submit(Account account, ActivityContext activity, QrPayload qr, LocationValue value) throws Exception {
                 String key = account.uid + "|" + qr.activeId;
+                boolean previouslyUncertain;
                 synchronized (stateLock) {
-                    if (snapshot.uncertain.contains(key)) return new SignResult(SignResult.State.UNCERTAIN, "上次结果待核对，未重复提交。请点管理核对后再继续。");
-                    snapshot.uncertain.add(key);
+                    previouslyUncertain = !snapshot.uncertain.add(key);
                     store.save(snapshot);
                 }
                 SignResult result = client.submit(account, activity, qr, LocationValue.empty());
                 synchronized (stateLock) {
-                    if (result != null && result.state != SignResult.State.UNCERTAIN) snapshot.uncertain.remove(key);
-                    if (result != null && (result.state == SignResult.State.SUCCESS || result.state == SignResult.State.ALREADY_SIGNED)) snapshot.completed.add(key);
+                    if (result != null) {
+                        if (result.state == SignResult.State.SUCCESS || result.state == SignResult.State.ALREADY_SIGNED) {
+                            snapshot.completed.add(key);
+                            snapshot.uncertain.remove(key);
+                        } else if (!previouslyUncertain && result.state != SignResult.State.UNCERTAIN) {
+                            snapshot.uncertain.remove(key);
+                        }
+                    }
                     store.save(snapshot);
                 }
                 return result;
@@ -378,7 +384,7 @@ public final class MainActivity extends Activity {
             String key = keys.get(index);
             new AlertDialog.Builder(this).setTitle(titles[index]).setMessage("请根据官方应用中的实际状态选择。程序不会自行重试不确定的请求。")
                     .setNegativeButton("尚未核对", null)
-                    .setNeutralButton("已确认未完成，允许补扫", (dialog, which) -> mutateStore(() -> snapshot.uncertain.remove(key), () -> { statuses.remove(account.uid); renderAccounts(); }))
+                    .setNeutralButton("已确认未完成", (dialog, which) -> mutateStore(() -> snapshot.uncertain.remove(key), () -> { statuses.remove(account.uid); renderAccounts(); }))
                     .setPositiveButton("已确认完成，记录成功", (dialog, which) -> mutateStore(() -> { snapshot.uncertain.remove(key); snapshot.completed.add(key); }, () -> { statuses.put(account.uid, "已根据核对结果标记完成"); renderAccounts(); })).show();
         }).show();
     }
